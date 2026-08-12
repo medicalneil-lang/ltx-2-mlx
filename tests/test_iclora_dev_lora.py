@@ -17,10 +17,18 @@ Covers the two behavioral guarantees added when running the Comfy IC-LoRA recipe
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from ltx_pipelines_mlx.ic_lora import ICLoraPipeline
+from ltx_pipelines_mlx.cli import _cmd_ic_lora
+from ltx_pipelines_mlx.ic_lora import (
+    ICLoraPipeline,
+    _quality_guider_params,
+    _resolve_stage1_steps,
+    _stage1_sigmas,
+)
+from ltx_pipelines_mlx.scheduler import DISTILLED_SIGMAS
 
 
 def _bare_pipe(
@@ -98,6 +106,90 @@ def test_dev_mode_without_distilled_configured(tmp_path):
     ic = [("ic.safetensors", 1.0)]
     pipe = _bare_pipe(tmp_path, dev_mode=True, distilled_lora_path=None, lora_paths=ic)
     assert pipe._effective_lora_paths() == ic
+
+
+def test_quality_mode_excludes_distilled_lora(tmp_path):
+    """Pure-dev quality inference fuses only the task IC-LoRA."""
+    (tmp_path / "distilled.safetensors").write_bytes(b"")
+    ic = [("ic.safetensors", 1.4)]
+    pipe = _bare_pipe(
+        tmp_path,
+        dev_mode=True,
+        distilled_lora_path="distilled.safetensors",
+        lora_paths=ic,
+    )
+    assert pipe._effective_lora_paths(include_distilled=False) == ic
+
+
+# --- quality-mode schedule and guidance -------------------------------------
+
+
+def test_fast_mode_rejects_more_than_eight_steps():
+    """Fast mode must not silently truncate a requested production schedule."""
+    with pytest.raises(ValueError, match="at most 8"):
+        _resolve_stage1_steps(30, quality_mode=False)
+
+
+def test_generate_rejects_fast_thirty_steps_before_loading_models():
+    """The public pipeline fails before touching Gemma or the transformer."""
+    pipe = object.__new__(ICLoraPipeline)
+    with pytest.raises(ValueError, match="at most 8"):
+        pipe.generate(prompt="test", video_conditioning=[], frame_rate=24.0, stage1_steps=30)
+
+
+def test_cli_rejects_fast_thirty_steps_before_resolving_model():
+    """CLI users receive the schedule error even when the model path is bad."""
+    args = SimpleNamespace(
+        quality_mode=False,
+        dev_transformer=None,
+        skip_stage_2=False,
+        upsample_only=False,
+        refine_steps=None,
+        stage1_steps=30,
+    )
+    with pytest.raises(SystemExit, match="at most 8"):
+        _cmd_ic_lora(args)
+
+
+def test_fast_mode_default_schedule_is_unchanged():
+    """The existing eight-step Comfy path remains byte-for-byte scheduled."""
+    steps = _resolve_stage1_steps(None, quality_mode=False)
+    assert _stage1_sigmas(steps, quality_mode=False, num_tokens=1024) == DISTILLED_SIGMAS
+
+
+def test_quality_mode_uses_full_dynamic_schedule():
+    """Thirty requested quality steps produce thirty real denoise intervals."""
+    steps = _resolve_stage1_steps(None, quality_mode=True)
+    sigmas = _stage1_sigmas(steps, quality_mode=True, num_tokens=1024)
+    assert steps == 30
+    assert len(sigmas) == 31
+    assert sigmas[0] == pytest.approx(1.0)
+    assert sigmas[-1] == pytest.approx(0.0)
+
+
+def test_quality_mode_requires_dev_before_loading_models():
+    """Guidance cannot accidentally run against distilled transformer weights."""
+    pipe = object.__new__(ICLoraPipeline)
+    pipe.dev_mode = False
+    with pytest.raises(ValueError, match="requires a dev transformer"):
+        pipe.generate(prompt="test", video_conditioning=[], frame_rate=24.0, quality_mode=True)
+
+
+def test_quality_guidance_is_video_only_stg():
+    """Official block 29 maps to local index 28 and audio STG stays disabled."""
+    video, audio = _quality_guider_params(cfg_scale=4.0, stg_scale=1.0, stg_block=29)
+    assert video.cfg_scale == 4.0
+    assert video.stg_scale == 1.0
+    assert video.stg_blocks == [28]
+    assert audio.cfg_scale == 7.0
+    assert audio.stg_scale == 0.0
+    assert audio.stg_blocks == []
+
+
+def test_quality_guidance_rejects_invalid_block():
+    """The public one-based block number cannot address outside the 48-layer DiT."""
+    with pytest.raises(ValueError, match=r"\[1, 48\]"):
+        _quality_guider_params(cfg_scale=4.0, stg_scale=1.0, stg_block=49)
 
 
 # --- dev-transformer detection (via real __init__) ---------------------------

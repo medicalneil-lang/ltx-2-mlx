@@ -18,6 +18,10 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from ltx_core_mlx.components.guiders import (
+    MultiModalGuiderParams,
+    create_multimodal_guider_factory,
+)
 from ltx_core_mlx.components.patchifiers import (
     compute_video_latent_shape,
     snap_output_dimensions,
@@ -41,11 +45,57 @@ from ltx_pipelines_mlx.iclora_utils import (
     append_ic_lora_reference_video_conditionings,
     read_lora_reference_downscale_factor,
 )
-from ltx_pipelines_mlx.scheduler import DISTILLED_SIGMAS, STAGE_2_SIGMAS
+from ltx_pipelines_mlx.scheduler import DISTILLED_SIGMAS, STAGE_2_SIGMAS, ltx2_schedule
+from ltx_pipelines_mlx.utils.constants import DEFAULT_IC_LORA_QUALITY_NEGATIVE_PROMPT
 from ltx_pipelines_mlx.utils.helpers import create_noised_state
-from ltx_pipelines_mlx.utils.samplers import denoise_loop
+from ltx_pipelines_mlx.utils.samplers import denoise_loop, guided_denoise_loop
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_stage1_steps(stage1_steps: int | None, quality_mode: bool) -> int:
+    """Validate and resolve Stage 1 steps for fast or quality inference."""
+    resolved = stage1_steps if stage1_steps is not None else (30 if quality_mode else 8)
+    if resolved < 1:
+        raise ValueError(f"stage1_steps must be at least 1, got {resolved}")
+    if not quality_mode and resolved > len(DISTILLED_SIGMAS) - 1:
+        raise ValueError(
+            f"Fast IC-LoRA supports at most {len(DISTILLED_SIGMAS) - 1} Stage 1 steps; "
+            "use quality_mode=True with a dev transformer for a dynamic schedule"
+        )
+    return resolved
+
+
+def _stage1_sigmas(stage1_steps: int, quality_mode: bool, num_tokens: int) -> list[float]:
+    """Return the dynamic dev schedule or the fixed distilled schedule."""
+    if quality_mode:
+        return ltx2_schedule(stage1_steps, num_tokens=num_tokens)
+    return DISTILLED_SIGMAS[: stage1_steps + 1]
+
+
+def _quality_guider_params(
+    cfg_scale: float,
+    stg_scale: float,
+    stg_block: int,
+) -> tuple[MultiModalGuiderParams, MultiModalGuiderParams]:
+    """Build upstream-style guidance with STG restricted to video."""
+    if not 1 <= stg_block <= 48:
+        raise ValueError(f"stg_block must be in [1, 48], got {stg_block}")
+    video = MultiModalGuiderParams(
+        cfg_scale=cfg_scale,
+        stg_scale=stg_scale,
+        rescale_scale=0.7,
+        modality_scale=3.0,
+        stg_blocks=[stg_block - 1],
+    )
+    audio = MultiModalGuiderParams(
+        cfg_scale=7.0,
+        stg_scale=0.0,
+        rescale_scale=0.7,
+        modality_scale=3.0,
+        stg_blocks=[],
+    )
+    return video, audio
 
 
 class ICLoraPipeline(BasePipeline):
@@ -161,16 +211,17 @@ class ICLoraPipeline(BasePipeline):
 
         self._loaded = True
 
-    def _effective_lora_paths(self) -> list[tuple[str, float]]:
+    def _effective_lora_paths(self, *, include_distilled: bool = True) -> list[tuple[str, float]]:
         """LoRA (path, strength) list fused into the transformer for generation.
 
-        In dev mode this is the task IC-LoRA(s) plus the distilled LoRA @0.5,
-        matching the Comfy IC-LoRA recipe: dev checkpoint + IC-LoRA @1.0 +
-        distilled-lora @0.5 fused into the *same* model. In distilled mode it is
-        just the task IC-LoRA(s).
+        In fast dev mode this is the task IC-LoRA(s) plus the distilled LoRA
+        @0.5, matching the Comfy IC-LoRA recipe. Quality mode passes
+        ``include_distilled=False`` so the official pure-dev schedule is not
+        contaminated by distilled guidance. In distilled mode it is just the
+        task IC-LoRA(s).
         """
         paths = list(self._lora_paths)
-        if self.dev_mode and self.distilled_lora_path:
+        if include_distilled and self.dev_mode and self.distilled_lora_path:
             distilled_file = Path(self.distilled_lora_path)
             if not distilled_file.is_absolute():
                 distilled_file = self.model_dir / self.distilled_lora_path
@@ -179,7 +230,7 @@ class ICLoraPipeline(BasePipeline):
             paths.append((str(distilled_file), self.distilled_lora_strength))
         return paths
 
-    def _fuse_loras(self) -> None:
+    def _fuse_loras(self, *, include_distilled: bool = True) -> None:
         """Fuse all LoRA weights into the transformer.
 
         Reads LoRA files, applies ComfyUI key remapping, fuses deltas into
@@ -188,11 +239,11 @@ class ICLoraPipeline(BasePipeline):
         wrapper instead of being fused in-place — fusion happens at
         each block bind.
 
-        In dev mode the distilled LoRA is fused alongside the task IC-LoRA
-        (see :meth:`_effective_lora_paths`); LoRA deltas are additive, so
-        fusing them together in one pass is order-independent.
+        In fast dev mode the distilled LoRA is fused alongside the task
+        IC-LoRA (see :meth:`_effective_lora_paths`). Quality mode disables that
+        addition and fuses only task IC-LoRAs into the dev checkpoint.
         """
-        lora_paths = self._effective_lora_paths()
+        lora_paths = self._effective_lora_paths(include_distilled=include_distilled)
         if not lora_paths:
             return
 
@@ -369,6 +420,11 @@ class ICLoraPipeline(BasePipeline):
         single_stage: bool = False,
         upsample_only: bool = False,
         refine_steps: int | None = None,
+        quality_mode: bool = False,
+        negative_prompt: str = DEFAULT_IC_LORA_QUALITY_NEGATIVE_PROMPT,
+        cfg_scale: float = 4.0,
+        stg_scale: float = 1.0,
+        stg_block: int = 29,
     ) -> tuple[mx.array, mx.array]:
         """Generate video with IC-LoRA reference conditioning.
 
@@ -410,6 +466,13 @@ class ICLoraPipeline(BasePipeline):
                 more steps start from a higher sigma (more cleanup, more drift from the
                 draft). Capped at ``len(DISTILLED_SIGMAS) - 1``. ``refine_steps=3``
                 matches the STAGE_2_SIGMAS schedule.
+            quality_mode: Use the pure dev transformer with a dynamic schedule,
+                CFG, and video-only STG. Implies single-stage generation and does
+                not fuse the distilled LoRA.
+            negative_prompt: Negative prompt used for CFG in quality mode.
+            cfg_scale: Video CFG scale in quality mode.
+            stg_scale: Video-only STG scale in quality mode.
+            stg_block: One-based transformer block used for video STG.
 
         Returns:
             Tuple of (video_latent, audio_latent).
@@ -419,16 +482,32 @@ class ICLoraPipeline(BasePipeline):
                 f"conditioning_attention_strength must be in [0.0, 1.0], got {conditioning_attention_strength}"
             )
 
+        resolved_stage1_steps = _resolve_stage1_steps(stage1_steps, quality_mode)
+        quality_guider_params = None
+        if quality_mode:
+            if not self.dev_mode:
+                raise ValueError("quality_mode requires a dev transformer (--dev-transformer)")
+            if skip_stage_2 or upsample_only or refine_steps:
+                raise ValueError("quality_mode is single-stage and cannot be combined with Stage 2 options")
+            single_stage = True
+            quality_guider_params = _quality_guider_params(cfg_scale, stg_scale, stg_block)
+
         # Load text encoder, encode, free, then load generation components.
         # Done manually instead of _encode_text_and_load() to avoid loading
         # decoders (which we don't need until generate_and_save).
-        self._load_text_encoder()
-        video_embeds, audio_embeds = self._encode_text(prompt)
-        # NOTE: mx.eval is MLX graph evaluation, NOT Python eval()
-        mx.eval(video_embeds, audio_embeds)
-        if self.low_memory:
-            self.prompt_encoder.free()
-            aggressive_cleanup()
+        if quality_mode:
+            video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(
+                prompt,
+                negative_prompt,
+            )
+        else:
+            self._load_text_encoder()
+            video_embeds, audio_embeds = self._encode_text(prompt)
+            # NOTE: mx.eval is MLX graph evaluation, NOT Python eval()
+            mx.eval(video_embeds, audio_embeds)
+            if self.low_memory:
+                self.prompt_encoder.free()
+                aggressive_cleanup()
 
         # Load DiT + VAE encoder + upsampler (no decoders)
         self.load()
@@ -437,7 +516,7 @@ class ICLoraPipeline(BasePipeline):
         assert self.vae_encoder is not None
 
         # Fuse LoRA into transformer for Stage 1
-        self._fuse_loras()
+        self._fuse_loras(include_distilled=not quality_mode)
 
         # --- Stage 1: generation with IC-LoRA ---
         # Two-stage generates at half res (Stage 2 upscales 2x, so full dims must
@@ -498,20 +577,43 @@ class ICLoraPipeline(BasePipeline):
             initial_latent=None,
         )
 
-        # Denoise stage 1. Dev and distilled share the fixed 8-step DISTILLED_SIGMAS
-        # (the Comfy IC-LoRA workflows use these exact ManualSigmas for stage 1).
-        sigmas_1 = DISTILLED_SIGMAS[: stage1_steps + 1] if stage1_steps else DISTILLED_SIGMAS
+        # Fast mode follows the Comfy manual distilled sigmas. Quality mode uses
+        # the token-adaptive dev schedule from the official one-stage pipeline.
+        num_tokens = F * H_half * W_half
+        sigmas_1 = _stage1_sigmas(resolved_stage1_steps, quality_mode, num_tokens)
         x0_model = X0Model(self.dit)
 
         self._pre_denoise_flush(video_state, audio_state)
-        output_1 = denoise_loop(
-            model=x0_model,
-            video_state=video_state,
-            audio_state=audio_state,
-            video_text_embeds=video_embeds,
-            audio_text_embeds=audio_embeds,
-            sigmas=sigmas_1,
-        )
+        if quality_mode:
+            assert quality_guider_params is not None
+            video_params, audio_params = quality_guider_params
+            video_factory = create_multimodal_guider_factory(
+                video_params,
+                negative_context=neg_video_embeds,
+            )
+            audio_factory = create_multimodal_guider_factory(
+                audio_params,
+                negative_context=neg_audio_embeds,
+            )
+            output_1 = guided_denoise_loop(
+                model=x0_model,
+                video_state=video_state,
+                audio_state=audio_state,
+                video_text_embeds=video_embeds,
+                audio_text_embeds=audio_embeds,
+                video_guider_factory=video_factory,
+                audio_guider_factory=audio_factory,
+                sigmas=sigmas_1,
+            )
+        else:
+            output_1 = denoise_loop(
+                model=x0_model,
+                video_state=video_state,
+                audio_state=audio_state,
+                video_text_embeds=video_embeds,
+                audio_text_embeds=audio_embeds,
+                sigmas=sigmas_1,
+            )
         if self.low_memory:
             aggressive_cleanup()
 
@@ -703,6 +805,11 @@ class ICLoraPipeline(BasePipeline):
         single_stage: bool = False,
         upsample_only: bool = False,
         refine_steps: int | None = None,
+        quality_mode: bool = False,
+        negative_prompt: str = DEFAULT_IC_LORA_QUALITY_NEGATIVE_PROMPT,
+        cfg_scale: float = 4.0,
+        stg_scale: float = 1.0,
+        stg_block: int = 29,
     ) -> str:
         """Generate IC-LoRA conditioned video+audio and save to file.
 
@@ -723,6 +830,11 @@ class ICLoraPipeline(BasePipeline):
             upsample_only: Half-res gen + latent upsample, no refine (full-res output).
             refine_steps: With upsample_only, run an N-step control-aware refine
                 after the upsample (full-res control re-applied, IC-LoRA fused).
+            quality_mode: Pure-dev, dynamically scheduled guided generation.
+            negative_prompt: Negative prompt used by quality-mode CFG.
+            cfg_scale: Video CFG scale in quality mode.
+            stg_scale: Video-only STG scale in quality mode.
+            stg_block: One-based transformer block used for video STG.
 
         Returns:
             Path to the output video file.
@@ -743,6 +855,11 @@ class ICLoraPipeline(BasePipeline):
             single_stage=single_stage,
             upsample_only=upsample_only,
             refine_steps=refine_steps,
+            quality_mode=quality_mode,
+            negative_prompt=negative_prompt,
+            cfg_scale=cfg_scale,
+            stg_scale=stg_scale,
+            stg_block=stg_block,
         )
 
         # Free generation components to make room for decoders

@@ -22,6 +22,8 @@ import argparse
 import sys
 import time
 
+from ltx_pipelines_mlx.utils.constants import DEFAULT_IC_LORA_QUALITY_NEGATIVE_PROMPT
+
 DEFAULT_MODEL = "dgrauet/ltx-2.3-mlx-q8"
 DEFAULT_GEMMA = "mlx-community/gemma-3-12b-it-4bit"
 
@@ -389,7 +391,12 @@ examples:
         metavar="ARG",
         help=("Reference image for I2V. Form: PATH [FRAME_IDX STRENGTH [CRF]]. Repeatable to anchor multiple frames."),
     )
-    ic.add_argument("--stage1-steps", type=int, default=None, help="Stage 1 denoising steps")
+    ic.add_argument(
+        "--stage1-steps",
+        type=int,
+        default=None,
+        help="Stage 1 steps (fast: default/max 8; --quality-mode: default 30)",
+    )
     ic.add_argument("--stage2-steps", type=int, default=None, help="Stage 2 denoising steps")
     ic.add_argument(
         "--conditioning-strength",
@@ -429,14 +436,46 @@ examples:
             "Tracks the control signal more tightly than two-stage; slower at large res."
         ),
     )
+    ic.add_argument(
+        "--quality-mode",
+        action="store_true",
+        help=(
+            "Official dev-quality IC-LoRA path: pure dev transformer, dynamic "
+            "schedule, CFG, and video-only STG. Implies --single-stage and "
+            "does not fuse --distilled-lora. Defaults to 30 steps."
+        ),
+    )
+    ic.add_argument(
+        "--negative-prompt",
+        default=DEFAULT_IC_LORA_QUALITY_NEGATIVE_PROMPT,
+        help="Negative prompt for --quality-mode CFG",
+    )
+    ic.add_argument(
+        "--cfg-scale",
+        type=float,
+        default=None,
+        help="Video CFG scale for --quality-mode (default: 4.0)",
+    )
+    ic.add_argument(
+        "--stg-scale",
+        type=float,
+        default=None,
+        help="Video-only STG scale for --quality-mode (default: 1.0)",
+    )
+    ic.add_argument(
+        "--stg-block",
+        type=int,
+        default=29,
+        help="One-based video transformer block for STG (default: 29; internal index 28)",
+    )
 
     ic.add_argument(
         "--dev-transformer",
         default=None,
         help=(
-            "Dev (non-distilled) transformer filename. Enables dev mode: the "
-            "distilled LoRA is fused alongside the IC-LoRA (Comfy IC-LoRA recipe). "
-            "e.g. transformer.safetensors in a dev model dir"
+            "Dev (non-distilled) transformer filename. Fast mode also fuses the "
+            "distilled LoRA (Comfy recipe); --quality-mode keeps the transformer "
+            "pure dev. e.g. transformer-dev.safetensors"
         ),
     )
 
@@ -1035,6 +1074,17 @@ def _cmd_ic_lora(args: argparse.Namespace) -> None:
 
     from ltx_pipelines_mlx.ic_lora import ICLoraPipeline
 
+    if args.quality_mode and not args.dev_transformer:
+        raise SystemExit("ic-lora --quality-mode requires --dev-transformer")
+    if args.quality_mode and (args.skip_stage_2 or args.upsample_only or args.refine_steps):
+        raise SystemExit("ic-lora --quality-mode is single-stage and cannot use Stage 2 options")
+    if args.stage1_steps is not None and args.stage1_steps < 1:
+        raise SystemExit("ic-lora --stage1-steps must be at least 1")
+    if not args.quality_mode and args.stage1_steps is not None and args.stage1_steps > 8:
+        raise SystemExit("ic-lora fast mode supports at most 8 Stage 1 steps; use --quality-mode for more")
+    if args.quality_mode and not 1 <= args.stg_block <= 48:
+        raise SystemExit("ic-lora --stg-block must be in [1, 48]")
+
     # Parse --lora pairs into (path, strength) tuples
     lora_paths = [(path, float(strength)) for path, strength in args.lora]
 
@@ -1042,7 +1092,9 @@ def _cmd_ic_lora(args: argparse.Namespace) -> None:
     video_conditioning = [(path, float(strength)) for path, strength in args.video_conditioning]
 
     if not args.quiet:
-        if args.single_stage:
+        if args.quality_mode:
+            topology = "quality-mode pure-dev single-stage (CFG + video STG)"
+        elif args.single_stage:
             topology = "single-stage full-res"
         elif args.upsample_only and args.refine_steps:
             topology = f"upsample + {args.refine_steps}-step control-aware refine (half-res gen + 2x upsample)"
@@ -1063,12 +1115,12 @@ def _cmd_ic_lora(args: argparse.Namespace) -> None:
         low_memory=True,
         low_ram_streaming=getattr(args, "low_ram", False),
         dev_transformer=getattr(args, "dev_transformer", None),
-        distilled_lora=getattr(args, "distilled_lora", None),
+        distilled_lora=None if args.quality_mode else getattr(args, "distilled_lora", None),
         distilled_lora_strength=getattr(args, "distilled_lora_strength", 0.5),
     )
     pipe.verbose = not args.quiet
 
-    if not args.quiet and pipe.dev_mode:
+    if not args.quiet and pipe.dev_mode and not args.quality_mode:
         # _effective_lora_paths resolves + validates the distilled LoRA (raises
         # early if missing) and returns it appended after the task IC-LoRA(s).
         # A missing --dev-transformer already hard-fails in the constructor.
@@ -1089,9 +1141,14 @@ def _cmd_ic_lora(args: argparse.Namespace) -> None:
         images=args.images,
         conditioning_attention_strength=args.conditioning_strength,
         skip_stage_2=args.skip_stage_2,
-        single_stage=args.single_stage,
+        single_stage=args.single_stage or args.quality_mode,
         upsample_only=args.upsample_only,
         refine_steps=args.refine_steps,
+        quality_mode=args.quality_mode,
+        negative_prompt=args.negative_prompt,
+        cfg_scale=args.cfg_scale if args.cfg_scale is not None else 4.0,
+        stg_scale=args.stg_scale if args.stg_scale is not None else 1.0,
+        stg_block=args.stg_block,
     )
     _print_result(args.output, t0, args.quiet)
 

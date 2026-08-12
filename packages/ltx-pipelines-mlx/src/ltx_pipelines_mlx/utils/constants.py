@@ -23,6 +23,10 @@ DEFAULT_NEGATIVE_PROMPT = (
     "inconsistent tone, cinematic oversaturation, stylized filters, or AI artifacts."
 )
 
+# Lightricks' LTX-2.3 Ingredients validation recipe uses this concise negative
+# prompt with the dev checkpoint, CFG 4.0, and video-only STG 1.0.
+DEFAULT_IC_LORA_QUALITY_NEGATIVE_PROMPT = "worst quality, inconsistent motion, blurry, jittery, distorted"
+
 
 @dataclass
 class PipelineParams:

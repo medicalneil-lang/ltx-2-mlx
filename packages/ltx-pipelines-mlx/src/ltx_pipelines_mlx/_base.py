@@ -209,7 +209,11 @@ class BasePipeline:
         with phase("Loading text encoder (Gemma)", verbose=self.verbose):
             self.prompt_encoder.load()
 
-    def _encode_text_with_negative(self, prompt: str) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    def _encode_text_with_negative(
+        self,
+        prompt: str,
+        negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
         """Load text encoder, encode prompt + negative prompt, materialize, free encoder.
 
         The two encode calls are materialized **separately** (intermediate
@@ -218,6 +222,10 @@ class BasePipeline:
         forwards into one Metal command buffer — under sustained system
         contention, that combined buffer exceeds the macOS GPU watchdog
         on <=48 GB Macs at HQ shapes (e.g. 1280x704x97).
+
+        Args:
+            prompt: Positive generation prompt.
+            negative_prompt: Negative prompt used by classifier-free guidance.
 
         Returns:
             Tuple of (video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds).
@@ -229,7 +237,7 @@ class BasePipeline:
         with phase("Encoding prompt", verbose=self.verbose):
             video_embeds, audio_embeds = self._encode_text(prompt)
             _materialize(video_embeds, audio_embeds)
-            neg_video_embeds, neg_audio_embeds = self._encode_text(DEFAULT_NEGATIVE_PROMPT)
+            neg_video_embeds, neg_audio_embeds = self._encode_text(negative_prompt)
             _materialize(neg_video_embeds, neg_audio_embeds)
 
         # Free text encoder before loading heavy components
